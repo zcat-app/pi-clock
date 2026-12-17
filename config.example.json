@@ -1,0 +1,57 @@
+{
+  "location": {
+    "name": "Praha",
+    "latitude": 50.0796,
+    "longitude": 14.4308,
+    "timezone": "Europe/Prague"
+  },
+  "weather": {
+    "poll_minutes": 30,
+    "offsets_hours": [
+      3,
+      6,
+      12,
+      24
+    ]
+  },
+  "health": {
+    "poll_seconds": 60,
+    "services": [
+      {
+        "name": "example.com",
+        "url": "https://example.com/",
+        "local": false,
+        "expect_status": 200
+      }
+    ]
+  },
+  "pid": {
+    "enabled": false,
+    "api_key": "",
+    "stops": [
+      {
+        "name": "Muzeum",
+        "default": true,
+        "types": [
+          "metro",
+          "tram"
+        ]
+      },
+      {
+        "name": "Florenc"
+      }
+    ],
+    "poll_departures_seconds": 45,
+    "gtfs_refresh_days": 7
+  },
+  "ui": {
+    "fps": 30,
+    "idle_resume_seconds": 60
+  },
+  "rotation": {
+    "weather_seconds": 25,
+    "pid_seconds": 20,
+    "departures_seconds": 15,
+    "health_seconds": 20
+  }
+}

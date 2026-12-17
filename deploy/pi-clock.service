@@ -1,0 +1,26 @@
+# pi-clock systemd unit template rendered by install.sh (--service).
+# Placeholders: __USER__ (actual non-root user), __DIR__ (stable managed
+# current symlink path), __PYTHON__ (system Python, e.g. /usr/bin/python3).
+[Unit]
+Description=pi-clock kiosk display
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__DIR__
+Environment=SDL_VIDEODRIVER=kmsdrm
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__PYTHON__ -m app.main --fullscreen
+Restart=always
+RestartSec=5
+MemoryMax=480M
+SyslogIdentifier=pi-clock
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+UtmpIdentifier=tty7
+
+[Install]
+WantedBy=multi-user.target
