@@ -171,6 +171,7 @@ class PidSource:
         self.alert_poll = max(60, p.get("poll_news_minutes", 3) * 60)
         self._feeds = {}
         self._feed_incomplete = {}
+        self._alerts_polled = False
         self.mock = False
         self._lock = threading.Lock()
         self._dismissed = set()
@@ -543,6 +544,7 @@ class PidSource:
             for kind in ("mimoradnosti", "vyluky"):
                 self._feeds[kind] = fetched[kind]
                 self._feed_incomplete[kind] = incomplete[kind]
+            self._alerts_polled = True
             if self._alerts_complete_locked():
                 self._dismissed.intersection_update(
                     a["id"] for rows in self._feeds.values() for a in rows)
@@ -605,6 +607,9 @@ class PidSource:
             self._feed_incomplete[kind] = had_invalid
         return rows
 
+    def _alerts_ready_locked(self):
+        return self.mock or self._alerts_polled or bool(self._feeds)
+
     def _alerts_complete_locked(self):
         return (
             self.mock
@@ -634,6 +639,11 @@ class PidSource:
             ]
             complete = self._alerts_complete_locked()
         return rows, complete
+
+    @property
+    def alerts_ready(self):
+        with self._lock:
+            return self._alerts_ready_locked()
 
     @property
     def alerts_complete(self):

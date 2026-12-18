@@ -758,7 +758,7 @@ class RenderingOptimizationTests(unittest.TestCase):
             self.assertEqual(pregen_calls, [])
             self.assertEqual(spoken_calls, 0)
 
-        # Part B: Real Reader retries a failed bg job on next second without pane redraw, and coalesces once cached.
+        # Part B: Real Reader suppresses failed bg retry during cooldown, retries without redraw once base cooldown expires, and coalesces once cached.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             piper_bin = root / "piper"
@@ -799,6 +799,7 @@ class RenderingOptimizationTests(unittest.TestCase):
                 return _FakeProc(out_path, fail_now=(attempts[0] == 1))
 
             t_wall = 200.0
+            t_reader_mono = 200.0
             with patch("app.main.ROOT", folder), \
                  patch.object(reader_mod, "PIPER", str(piper_bin)), \
                  patch.object(reader_mod, "VOICES", {"cs": str(cs_voice), "en": str(en_voice)}), \
@@ -807,6 +808,7 @@ class RenderingOptimizationTests(unittest.TestCase):
                  patch("app.main.time.time", side_effect=lambda: t_wall), \
                  patch("app.ticker.time.monotonic", side_effect=lambda: t_mono):
                 app = App(self.cfg, mock_pid=False)
+                app.reader._clock = lambda: t_reader_mono
                 app.settings["skin"] = "clear"
                 app.health.snapshot = lambda: _health_rows(2, ok_override=True)
                 app.weather.snapshot = lambda: _weather_snap()
@@ -829,18 +831,31 @@ class RenderingOptimizationTests(unittest.TestCase):
                     self.assertEqual(app.reader.stats["failed"], 1)
                     expected_text = app.panes[3].spoken_text(app.ctx, lang="cs")
                     self.assertFalse(app.reader.has(expected_text, "cs"))
+                    self.assertEqual(attempts[0], 1)
 
-                    # t=201: stationary draw (0 pane renders!) retries the lost slot and succeeds.
+                    # t=201: stationary draw (+1s) is suppressed by bg retry cooldown (0 pane renders, 0 extra Piper starts).
                     t_wall = 201.0
+                    t_reader_mono = 201.0
+                    app.draw(screen, now)
+                    self.assertTrue(app.reader.wait_idle(timeout=3.0))
+                    self.assertEqual(render_count[0], 1)
+                    self.assertFalse(app.reader.has(expected_text, "cs"))
+                    self.assertEqual(attempts[0], 1)
+                    self.assertGreaterEqual(app.reader.stats["cooldown_skips"], 1)
+
+                    # Advance controlled monotonic by exactly base cooldown: stationary draw (0 pane renders!) retries and succeeds.
+                    t_reader_mono = 200.0 + reader_mod.BG_RETRY_BASE
+                    t_wall = t_reader_mono
                     app.draw(screen, now)
                     self.assertTrue(app.reader.wait_idle(timeout=3.0))
                     self.assertEqual(render_count[0], 1)
                     self.assertTrue(app.reader.has(expected_text, "cs"))
                     self.assertEqual(attempts[0], 2)
 
-                    # t=202..203: stationary draws coalesce cleanly with warm cache (no extra Piper starts).
-                    for sec in (202.0, 203.0):
-                        t_wall = sec
+                    # Subsequent stationary draws coalesce cleanly with warm cache (no extra Piper starts).
+                    for delta in (1.0, 2.0):
+                        t_reader_mono = 200.0 + reader_mod.BG_RETRY_BASE + delta
+                        t_wall = t_reader_mono
                         app.draw(screen, now)
                     self.assertTrue(app.reader.wait_idle(timeout=3.0))
                     self.assertEqual(render_count[0], 1)

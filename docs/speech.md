@@ -24,6 +24,12 @@ Setup verifies SHA-256 checksums on downloads and refuses conflicting voice file
 
 Obtain the [Kasandra model](https://github.com/ondrazarici/kasandra-local-voice-cz-piper) separately under the provider’s terms. Place both `kasandra.onnx` and `kasandra.onnx.json` in the vendor directory under `voices/`. Select Czech and enable Sound. No Czech model is included or downloaded automatically. English works independently.
 
+## Background speech
+
+With Sound on, the kiosk prepares announcements for the selected language. After a language switch, the first reading may take a few seconds. The kiosk waits for the initial service checks and alert poll before preparing those summaries. If synthesis fails, automatic retries slow down. You can still tap the clock to retry immediately.
+
+A cold reading can play one sentence while Piper prepares the next. The kiosk reuses those clips for later readings and favors current summaries when clearing space in the cache.
+
 ## Troubleshooting
 
 The speaker indicator checks for the Piper executable and model file. Synthesis also needs the matching JSON file. Cached audio lives under `state/tts/` with a 200 MiB limit. If replacing a model under the same name, stop the kiosk before clearing its generated WAVs.

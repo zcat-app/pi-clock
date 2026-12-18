@@ -106,6 +106,16 @@ class Pane:
         """Text read aloud when the pane content is tapped."""
         return ""
 
+    def pregen_ready(self, ctx):
+        """Return True when this pane's data is ready for background warming."""
+        return True
+
+    def pregen_text(self, ctx, lang=None):
+        """Text eligible for background warming (empty while not ready)."""
+        if not self.pregen_ready(ctx):
+            return ""
+        return self.spoken_text(ctx, lang=lang)
+
     def read_aloud(self, ctx):
         """Read this pane, or cancel its current speech on a repeated clock tap."""
         r = ctx.get("reader")
@@ -127,7 +137,7 @@ class Pane:
         if not r.available():
             r.pregen("", lang, slot=slot)
             return
-        text = self.spoken_text(ctx, lang=lang)
+        text = self.pregen_text(ctx, lang=lang)
         r.pregen(text, lang, slot=slot)
 
     def render(self, surf, rect, ctx):
@@ -285,6 +295,13 @@ class HealthPane(Pane):
             nxt = min(nxt, float(limit))
         self._scroll = nxt
         return bool(dy)
+
+    def pregen_ready(self, ctx):
+        health = ctx.get("health")
+        if health is None:
+            return False
+        rows = health.snapshot()
+        return bool(rows) and all(row.get("ok") is not None for row in rows)
 
     def spoken_text(self, ctx, lang=None):
         rows = ctx["health"].snapshot()
@@ -446,6 +463,12 @@ class PidPane(Pane):
     def handle_scroll(self, dy):
         self._scroll = max(0, getattr(self, "_scroll", 0) - dy)
         return bool(dy)
+
+    def pregen_ready(self, ctx):
+        pid = ctx.get("pid")
+        if pid is None:
+            return False
+        return bool(getattr(pid, "alerts_ready", True))
 
     def spoken_text(self, ctx, lang=None):
         pid = ctx["pid"]

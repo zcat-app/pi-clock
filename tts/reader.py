@@ -31,6 +31,10 @@ VOICES = {
 }
 CACHE = os.path.join(ROOT, "state", "tts")
 CACHE_CAP = 200 * 1024 * 1024  # prune LRU beyond this
+BG_RETRY_BASE = 30.0           # initial monotonic cooldown after bg failure/timeout
+BG_RETRY_MAX = 600.0           # upper bound on exponential bg retry cooldown
+BG_COOLDOWN_MAX_KEYS = 256     # bound retained per-key cooldown state
+HIT_TIME_MAX_KEYS = 512        # bound in-memory cache-hit recency map
 
 
 def _split_sentences(text, max_parts=3, min_len=15):
@@ -62,7 +66,9 @@ class Reader:
     def __init__(self):
         self.enabled = True
         self.lang = "cs"
+        self._clock = None
         self._seq = itertools.count()  # FIFO within a priority level
+        self._pin_seq = itertools.count()  # recency order for active slot pins
         # priorities: 0 = playback, 1 = pregen for the ACTIVE language,
         # 2 = pregen for the secondary language (runs only when nothing
         # more important is queued — never blocks, never starves primary)
@@ -73,6 +79,10 @@ class Reader:
         self._fg_req = None           # pending foreground request
         self._bg_slots = {}           # slot -> {"seq", "text", "lang", "key", "slot"}
         self._slot_wanted = {}        # slot -> latest desired audio key (for valid preemption retries)
+        self._slot_pins = {}          # slot -> {"lang", "key", "paths": frozenset, "seq"}
+        self._bg_cooldowns = {}       # audio key -> {"failures", "until", "updated"}
+        self._hit_times = {}          # wav path -> in-memory last-hit wall time
+        self._pruning_newest = None   # newly published wav protected last during _prune_cache
         self._running_job = None      # active worker job dict
         self._current = None          # foreground text being generated/played
         self._state = None            # None | 'pending' | 'gen' | 'play'
@@ -88,6 +98,7 @@ class Reader:
             "cancelled": 0,
             "failed": 0,
             "timeouts": 0,
+            "cooldown_skips": 0,
         }
         self.q = _QueueWaiter(self)
         threading.Thread(target=self._worker, daemon=True).start()
@@ -125,6 +136,7 @@ class Reader:
         self._fg_req = None
         self._bg_slots.clear()
         self._slot_wanted.clear()
+        self._slot_pins.clear()
         self._current = None
         self._state = None
         self._t0 = 0.0
@@ -144,13 +156,33 @@ class Reader:
             if not self.enabled:
                 self._stop_all_locked("sound_off")
 
+    def _drop_pending_other_langs_locked(self, keep):
+        """Drop pending background jobs, wanted entries, and pins for languages other than keep."""
+        changed = False
+        for s in [k for k, v in self._bg_slots.items() if v["lang"] != keep]:
+            self._bg_slots.pop(s, None)
+            changed = True
+        for s in [k for k, v in self._slot_wanted.items() if v[1] != keep]:
+            self._slot_wanted.pop(s, None)
+        for s in [k for k, v in self._slot_pins.items() if v["lang"] != keep]:
+            self._slot_pins.pop(s, None)
+        return changed
+
     def set_lang(self, lang):
         if lang in VOICES:
             with self._cond:
                 if lang != self.lang:
                     self._cancel_foreground_locked("lang_change")
                     self.lang = lang
+                    self._drop_pending_other_langs_locked(lang)
                     self._cond.notify_all()
+
+    def drop_pending_other_langs(self, lang=None):
+        """Drop pending background jobs and pins for languages other than lang."""
+        with self._cond:
+            keep = lang or self.lang
+            if self._drop_pending_other_langs_locked(keep):
+                self._cond.notify_all()
 
     def available(self, lang=None):
         return os.path.isfile(PIPER) and os.path.isfile(VOICES.get(lang or self.lang, ""))
@@ -173,8 +205,102 @@ class Reader:
         h = hashlib.sha1(f"{voice}|{lang}|{text}".encode()).hexdigest()
         return os.path.join(CACHE, f"{h}.wav")
 
+    def _now(self):
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    def _in_cooldown_locked(self, key, now=None):
+        entry = self._bg_cooldowns.get(key)
+        if entry is None:
+            return False
+        if now is None:
+            now = self._now()
+        return now < entry["until"]
+
+    def _record_cooldown_locked(self, key):
+        now = self._now()
+        prev = self._bg_cooldowns.get(key)
+        failures = (prev["failures"] + 1) if prev is not None else 1
+        delay = min(BG_RETRY_MAX, BG_RETRY_BASE * (2 ** min(failures - 1, 20)))
+        self._bg_cooldowns[key] = {
+            "failures": failures,
+            "until": now + delay,
+            "updated": now,
+        }
+        if len(self._bg_cooldowns) > BG_COOLDOWN_MAX_KEYS:
+            expired = [k for k, v in self._bg_cooldowns.items() if v["until"] <= now and k != key]
+            expired.sort(key=lambda k: self._bg_cooldowns[k]["updated"])
+            for k in expired:
+                if len(self._bg_cooldowns) <= BG_COOLDOWN_MAX_KEYS:
+                    break
+                self._bg_cooldowns.pop(k, None)
+            if len(self._bg_cooldowns) > BG_COOLDOWN_MAX_KEYS:
+                oldest = sorted(
+                    (k for k in self._bg_cooldowns if k != key),
+                    key=lambda k: self._bg_cooldowns[k]["updated"],
+                )
+                for k in oldest:
+                    if len(self._bg_cooldowns) <= BG_COOLDOWN_MAX_KEYS:
+                        break
+                    self._bg_cooldowns.pop(k, None)
+
+    def _clear_cooldown_locked(self, key):
+        self._bg_cooldowns.pop(key, None)
+
+    def _record_hit_time_locked(self, wav):
+        self._hit_times[wav] = time.time()
+        if len(self._hit_times) > HIT_TIME_MAX_KEYS:
+            oldest = min(self._hit_times, key=self._hit_times.get)
+            self._hit_times.pop(oldest, None)
+
+    def _pin_slot_locked(self, slot_key, lang, key, paths):
+        self._slot_pins[slot_key] = {
+            "lang": lang,
+            "key": key,
+            "paths": frozenset(paths),
+            "seq": next(self._pin_seq),
+        }
+
+    def _clear_slot_locked(self, slot_key, release_pin=True):
+        removed = self._bg_slots.pop(slot_key, None) is not None
+        self._slot_wanted.pop(slot_key, None)
+        if release_pin:
+            self._slot_pins.pop(slot_key, None)
+        if removed:
+            self._cond.notify_all()
+
+    def _release_failed_slot_pins_locked(self, job):
+        for s in job["slots"]:
+            pin = self._slot_pins.get(s)
+            if pin is not None and pin["key"] == job["key"]:
+                self._slot_pins.pop(s, None)
+
+    def _record_bg_failure_locked(self, job, key):
+        """Record a non-cancelled background synthesis/publication failure once."""
+        if job["kind"] == "bg" and not self._is_job_cancelled_locked(job):
+            self._record_cooldown_locked(key)
+            self._release_failed_slot_pins_locked(job)
+
+    def _has_whole(self, text, lang=None):
+        return bool(text) and os.path.exists(self._wav(text, lang or self.lang))
+
+    def _cached_part_paths(self, text, lang=None):
+        """Return cached WAV path tuple covering text (whole file preferred,
+        else all split sentence parts when every part exists), or None."""
+        if not text:
+            return None
+        lang = lang or self.lang
+        whole = self._wav(text, lang)
+        if os.path.exists(whole):
+            return (whole,)
+        parts = _split_sentences(text)
+        if len(parts) > 1:
+            part_wavs = tuple(self._wav(p, lang) for p in parts)
+            if all(os.path.exists(w) for w in part_wavs):
+                return part_wavs
+        return None
+
     def has(self, text, lang=None):
-        return os.path.exists(self._wav(text, lang or self.lang))
+        return self._cached_part_paths(text, lang) is not None
 
     def is_scheduled(self, text, lang=None, slot=None):
         """Return True if slot is already cleanly reconciled with text (pending or running)."""
@@ -221,19 +347,31 @@ class Reader:
     def pregen(self, text, lang=None, active_lang=None, slot=None):
         """Cache text (no playback, no UI state), coalesced by slot.
         Active-language jobs take priority over secondary-language jobs.
-        Empty or already-cached updates still drop obsolete pending work and
-        clear desired ownership for slot."""
+        Empty, unavailable, or cooldown-suppressed updates drop obsolete
+        pending work and release slot pins; cache hits drop obsolete pending
+        work while keeping the slot's active summary pinned."""
         with self._cond:
             lang = lang or self.lang
             slot_key = slot if slot is not None else ("_text", lang, text)
-            if not text or not self.enabled or not self._voice_available(lang) or self.has(text, lang):
+            if not text or not self.enabled or not self._voice_available(lang):
                 if slot is not None:
-                    removed = self._bg_slots.pop(slot_key, None) is not None
-                    self._slot_wanted.pop(slot_key, None)
-                    if removed:
-                        self._cond.notify_all()
+                    self._clear_slot_locked(slot_key, release_pin=True)
                 return
             key = self._audio_key(text, lang)
+            cached = self._cached_part_paths(text, lang)
+            if cached is not None:
+                self._clear_cooldown_locked(key)
+                if slot is not None:
+                    self._clear_slot_locked(slot_key, release_pin=False)
+                    self._pin_slot_locked(slot_key, lang, key, cached)
+                return
+            if self._in_cooldown_locked(key):
+                self.stats["cooldown_skips"] += 1
+                if slot is not None:
+                    self._clear_slot_locked(slot_key, release_pin=True)
+                return
+            if slot is not None:
+                self._pin_slot_locked(slot_key, lang, key, (self._wav(text, lang),))
             self._slot_wanted[slot_key] = key
             existing = self._bg_slots.get(slot_key)
             if existing is not None and existing["key"] == key:
@@ -285,7 +423,7 @@ class Reader:
                 self._fg_req = None
                 self._current = text
                 self._state = "gen"
-                self._t0 = time.monotonic()
+                self._t0 = self._now()
                 self.pane_id = target_pane
                 self.stats["promoted"] += 1
                 self._cond.notify_all()
@@ -302,7 +440,7 @@ class Reader:
             }
             self._current = text
             self._state = "pending"
-            self._t0 = time.monotonic()
+            self._t0 = self._now()
             self.pane_id = target_pane
 
             if running is not None and not running["killed"]:
@@ -367,7 +505,7 @@ class Reader:
 
     def elapsed(self):
         with self._lock:
-            return time.monotonic() - self._t0 if self._t0 else 0.0
+            return self._now() - self._t0 if self._t0 else 0.0
 
     # -- worker -----------------------------------------------------------
     def _is_job_cancelled_locked(self, job):
@@ -396,16 +534,35 @@ class Reader:
                 "killed": False,
                 "cancel_reason": None,
             }
-        stale_slots = [
-            s for s, entry in self._bg_slots.items()
-            if not entry["text"]
-            or not self._voice_available(entry["lang"])
-            or self.has(entry["text"], entry["lang"])
-        ]
-        for s in stale_slots:
-            entry = self._bg_slots.pop(s, None)
-            if entry is not None and self._slot_wanted.get(s) == entry["key"]:
-                self._slot_wanted.pop(s, None)
+        now = self._now()
+        for s in list(self._bg_slots):
+            entry = self._bg_slots.get(s)
+            if entry is None:
+                continue
+            if not entry["text"] or not self._voice_available(entry["lang"]):
+                self._bg_slots.pop(s, None)
+                if self._slot_wanted.get(s) == entry["key"]:
+                    self._slot_wanted.pop(s, None)
+                if self._slot_pins.get(s, {}).get("key") == entry["key"]:
+                    self._slot_pins.pop(s, None)
+                continue
+            cached = self._cached_part_paths(entry["text"], entry["lang"])
+            if cached is not None:
+                self._clear_cooldown_locked(entry["key"])
+                self._bg_slots.pop(s, None)
+                if self._slot_wanted.get(s) == entry["key"]:
+                    self._slot_wanted.pop(s, None)
+                if self._slot_pins.get(s, {}).get("key") == entry["key"]:
+                    self._pin_slot_locked(s, entry["lang"], entry["key"], cached)
+                continue
+            if self._in_cooldown_locked(entry["key"], now):
+                self.stats["cooldown_skips"] += 1
+                self._bg_slots.pop(s, None)
+                if self._slot_wanted.get(s) == entry["key"]:
+                    self._slot_wanted.pop(s, None)
+                if self._slot_pins.get(s, {}).get("key") == entry["key"]:
+                    self._slot_pins.pop(s, None)
+                continue
         if not self._bg_slots:
             return None
         primary = [e for e in self._bg_slots.values() if e["lang"] == self.lang]
@@ -427,22 +584,24 @@ class Reader:
         }
 
     def _ensure_wav(self, text, lang, job):
+        key = self._audio_key(text, lang)
         wav = self._wav(text, lang)
         if os.path.exists(wav):
-            try:
-                os.utime(wav)
-            except OSError:
-                pass
             with self._cond:
+                self._record_hit_time_locked(wav)
+                self._clear_cooldown_locked(key)
                 self.stats["cache_hits"] += 1
             return wav
         voice = VOICES.get(lang)
         if not voice or not os.path.exists(voice):
             return None
-        os.makedirs(CACHE, exist_ok=True)
-        tmp = f"{wav}.{next(self._seq)}.tmp"
+        tmp = None
         proc = None
+        published = None
+        reason = None
         try:
+            os.makedirs(CACHE, exist_ok=True)
+            tmp = f"{wav}.{next(self._seq)}.tmp"
             with self._cond:
                 if self._is_job_cancelled_locked(job):
                     self.stats["cancelled"] += 1
@@ -460,6 +619,7 @@ class Reader:
                 proc.communicate(text.encode(), timeout=120)
             except subprocess.TimeoutExpired:
                 with self._cond:
+                    self._record_bg_failure_locked(job, key)
                     job["promotable"] = False
                     job["killed"] = True
                     job["cancel_reason"] = "timeout"
@@ -469,17 +629,16 @@ class Reader:
                 return None
 
             with self._cond:
-                was_killed = job["killed"]
+                was_cancelled = self._is_job_cancelled_locked(job)
                 reason = job["cancel_reason"]
-                enabled = self.enabled
-                if was_killed or not enabled:
+                if was_cancelled:
                     job["promotable"] = False
                     self.stats["cancelled"] += 1
                     published = False
                 elif proc.returncode == 0 and os.path.exists(tmp):
                     os.replace(tmp, wav)
+                    self._clear_cooldown_locked(key)
                     self.stats["published"] += 1
-                    key = self._audio_key(text, lang)
                     for s in [k for k, v in self._bg_slots.items() if v["key"] == key]:
                         self._bg_slots.pop(s, None)
                     for s in [k for k, v in self._slot_wanted.items() if v == key]:
@@ -488,27 +647,52 @@ class Reader:
                 else:
                     job["promotable"] = False
                     self.stats["failed"] += 1
+                    self._record_bg_failure_locked(job, key)
                     published = None
-            if published is False:
-                logging.info("Piper synthesis cancelled (%s, rc=%s, kind=%s)",
-                             reason or "cancelled", proc.returncode, job["kind"])
+        except (OSError, ValueError):
+            with self._cond:
+                if self._is_job_cancelled_locked(job):
+                    job["promotable"] = False
+                    self.stats["cancelled"] += 1
+                    reason = job["cancel_reason"]
+                    cancelled = True
+                else:
+                    job["promotable"] = False
+                    self._record_bg_failure_locked(job, key)
+                    cancelled = False
+            if cancelled:
+                logging.info("Piper synthesis cancelled (%s, kind=%s)",
+                             reason or "cancelled", job["kind"])
                 return None
-            if published is True:
-                self._prune_cache()
-                return wav
-            logging.warning("Piper synthesis failed (rc=%s, lang=%s, kind=%s)",
-                            proc.returncode, lang, job["kind"])
-            return None
+            raise
         finally:
             self._terminate_and_reap(proc)
             with self._cond:
-                if self._piper is proc:
+                if proc is not None and self._piper is proc:
                     self._piper = None
-            if os.path.exists(tmp):
+            if tmp is not None and os.path.exists(tmp):
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+        if published is False:
+            logging.info("Piper synthesis cancelled (%s, rc=%s, kind=%s)",
+                         reason or "cancelled", proc.returncode, job["kind"])
+            return None
+        if published is True:
+            with self._lock:
+                self._pruning_newest = wav
+            try:
+                self._prune_cache()
+            finally:
+                with self._lock:
+                    if self._pruning_newest == wav:
+                        self._pruning_newest = None
+            return wav
+        logging.warning("Piper synthesis failed (rc=%s, lang=%s, kind=%s)",
+                        proc.returncode, lang, job["kind"])
+        return None
 
     def _wait_aplay(self, proc):
         if proc is None:
@@ -534,13 +718,17 @@ class Reader:
 
     def _play(self, job):
         text, lang = job["text"], job["lang"]
-        parts = [text] if self.has(text, lang) else _split_sentences(text)
+        parts = [text] if self._has_whole(text, lang) else _split_sentences(text)
         prev_aplay = None
+        last_idx = len(parts) - 1
         try:
-            for part in parts:
+            for idx, part in enumerate(parts):
                 wav = self._ensure_wav(part, lang, job)
                 if not wav:
                     return
+                if idx == last_idx:
+                    with self._cond:
+                        self._clear_cooldown_locked(job["key"])
                 if prev_aplay is not None:
                     self._wait_aplay(prev_aplay)
                     prev_aplay = None
@@ -555,20 +743,30 @@ class Reader:
                 self._wait_aplay(prev_aplay)
 
     def _run_bg(self, job):
-        wav = self._ensure_wav(job["text"], job["lang"], job)
+        cached = self._cached_part_paths(job["text"], job["lang"])
+        if cached is not None:
+            with self._cond:
+                self._clear_cooldown_locked(job["key"])
+                self.stats["cache_hits"] += 1
+            wavs = cached
+        else:
+            wav = self._ensure_wav(job["text"], job["lang"], job)
+            wavs = (wav,) if wav is not None else None
         with self._cond:
             # Atomically close the promotion window with the playback decision (SP-01).
             job["promotable"] = False
             promoted_active = (
-                wav is not None
+                wavs is not None
                 and job["fg_gen"] is not None
                 and job["fg_gen"] == self._fg_gen
                 and self.enabled
                 and not job["killed"]
             )
         if promoted_active:
-            aplay = self._start_aplay(wav, job)
-            if aplay is not None:
+            for wav in wavs:
+                aplay = self._start_aplay(wav, job)
+                if aplay is None:
+                    break
                 self._wait_aplay(aplay)
 
     def _worker(self):
@@ -611,21 +809,67 @@ class Reader:
                     self._cond.notify_all()
 
     def _prune_cache(self):
-        """Keep the WAV cache under CACHE_CAP (delete oldest first)."""
+        """Keep the WAV cache under CACHE_CAP.
+        Prefer keeping current active slot summaries (even on cache hits),
+        evicting oldest unpinned files first, then oldest pinned files while
+        protecting the newest file last to maintain the hard cap."""
         try:
-            files = [os.path.join(CACHE, f) for f in os.listdir(CACHE)
-                     if f.endswith(".wav")]
-            total = sum(os.path.getsize(f) for f in files)
+            with self._lock:
+                pinned_paths = {}
+                for pin in self._slot_pins.values():
+                    seq = pin["seq"]
+                    for p in pin["paths"]:
+                        prev = pinned_paths.get(p)
+                        if prev is None or seq > prev:
+                            pinned_paths[p] = seq
+                newest = self._pruning_newest
+                hit_times = dict(self._hit_times)
+
+            entries = []
+            total = 0
+            for name in os.listdir(CACHE):
+                if not name.endswith(".wav"):
+                    continue
+                path = os.path.join(CACHE, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                total += st.st_size
+                entries.append((path, st.st_size, st.st_mtime))
             if total <= CACHE_CAP:
                 return
-            files.sort(key=os.path.getmtime)
-            for f in files:
+
+            def sort_key(item):
+                path, _size, mtime = item
+                pin_seq = pinned_paths.get(path)
+                is_newest = (newest is not None and path == newest)
+                eff_mtime = max(mtime, hit_times.get(path, 0.0))
+                return (
+                    1 if (pin_seq is not None or is_newest) else 0,
+                    1 if is_newest else 0,
+                    pin_seq if pin_seq is not None else 0,
+                    eff_mtime,
+                )
+
+            entries.sort(key=sort_key)
+            removed = []
+            for path, size, _mtime in entries:
                 if total <= CACHE_CAP:
                     break
-                total -= os.path.getsize(f)
                 try:
-                    os.remove(f)
+                    os.remove(path)
+                except FileNotFoundError:
+                    total -= size
+                    removed.append(path)
+                    continue
                 except OSError:
-                    pass
+                    continue
+                total -= size
+                removed.append(path)
+            if removed:
+                with self._lock:
+                    for path in removed:
+                        self._hit_times.pop(path, None)
         except OSError:
             pass

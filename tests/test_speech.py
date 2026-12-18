@@ -9,6 +9,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import requests
+
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 import pygame
@@ -736,13 +738,17 @@ class SpeechLifecycleTests(unittest.TestCase):
 
                 r.pregen("Pending cs job.", "cs", slot=("health", None, "cs"))
                 r.pregen("Pending en job.", "en", slot=("health", None, "en"))
-                # Switch active language to English -> pending en job jumps ahead of cs job!
+                # Switch active language to English -> drops obsolete pending cs job and runs pending en job!
                 r.set_lang("en")
+                self.assertFalse(r.is_scheduled("Pending cs job.", "cs", slot=("health", None, "cs")))
+                self.assertTrue(r.is_scheduled("Pending en job.", "en", slot=("health", None, "en")))
                 blocker.set()
                 self.assertTrue(r.wait_idle(2.0))
 
                 synthesized = [p.stdin_text for p in factory.piper_procs]
-                self.assertEqual(synthesized, ["Running cs job.", "Pending en job.", "Pending cs job."])
+                self.assertEqual(synthesized, ["Running cs job.", "Pending en job."])
+                self.assertFalse(r.has("Pending cs job.", "cs"))
+                self.assertTrue(r.has("Pending en job.", "en"))
 
     def test_p01_cold_play_preserves_sentence_pipelining_and_lru_cache_cap(self):
         factory = FakePopenFactory()
@@ -820,7 +826,7 @@ class SpeechLifecycleTests(unittest.TestCase):
                 self.assertEqual(r.stats["published"], 1)
                 self.assertEqual(r.status(), (None, None))
 
-    def test_app_pregen_all_preserves_active_lang_and_warms_primary_before_secondary(self):
+    def test_app_pregen_all_preserves_active_lang_and_warms_only_active_language(self):
         factory = FakePopenFactory()
         blocker = threading.Event()
         factory.queue_piper(gate=blocker)
@@ -840,11 +846,12 @@ class SpeechLifecycleTests(unittest.TestCase):
                 blocker.set()
                 self.assertTrue(app.reader.wait_idle(2.0))
 
-                # All Czech (primary) summaries must run before English (secondary) summaries.
+                # App.pregen_all() warms ONLY the selected active language (cs).
                 voices = [os.path.basename(p.args[p.args.index("-m") + 1]) for p in factory.piper_procs]
-                first_en = voices.index("en_US-amy-medium.onnx")
-                self.assertTrue(all(v == "kasandra.onnx" for v in voices[:first_en]))
-                self.assertTrue(all(v == "en_US-amy-medium.onnx" for v in voices[first_en:]))
+                self.assertGreaterEqual(len(voices), 2)
+                self.assertTrue(all(v == "kasandra.onnx" for v in voices))
+                en_weather = app.panes[0].spoken_text(app.ctx, lang="en")
+                self.assertFalse(app.reader.has(en_weather, "en"))
 
     def test_auto_pregen_drops_pending_slot_when_pane_becomes_empty_or_warm(self):
         pygame.init()
@@ -1230,6 +1237,472 @@ class SpeechLifecycleTests(unittest.TestCase):
                     if p.poll() is None:
                         p.kill()
                         p.wait(timeout=5)
+
+    # -- S10 speech efficiency regression tests ------------------------------
+    def test_s10_startup_pid_and_health_readiness_suppresses_pregen_but_preserves_playback_and_fakes(self):
+        pygame.init()
+        screen = pygame.display.set_mode((800, 480))
+        factory = FakePopenFactory()
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["health"]["services"] = [
+            {"name": "Svc A", "url": "http://127.0.0.1:1", "local": True},
+            {"name": "Svc B", "url": "http://127.0.0.1:2", "local": False},
+        ]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p1, p2, p3, p4, p5 = self._patch_reader_env(root, factory)
+            with p1, p2, p3, p4, p5, patch("app.main.ROOT", folder):
+                app = App(cfg, mock_pid=False)
+                now = datetime(2026, 12, 16, 12, 0, tzinfo=app.tz)
+                pid_idx = next(i for i, p in enumerate(app.panes) if p.id == "pid")
+                health_idx = next(i for i, p in enumerate(app.panes) if p.id == "health")
+                pid_pane = app.panes[pid_idx]
+                health_pane = app.panes[health_idx]
+
+                # Before first PID poll and while health ok is None: pregen_all suppresses both.
+                self.assertFalse(app.pid.alerts_ready)
+                app.pregen_all()
+                self.assertTrue(app.reader.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 0)
+
+                # Active draws and 1s ticks on PID and Health also suppress pregen while unready.
+                wall = [1700000000.0]
+                with patch("time.time", side_effect=lambda: wall[0]):
+                    app._pick_pane(pid_idx)
+                    app.draw(screen, now)
+                    wall[0] += 1.0
+                    app.draw(screen, now)
+                    pid_pane._auto_pregen(app.ctx, None)
+                    self.assertTrue(app.reader.wait_idle(2.0))
+                    self.assertEqual(len(factory.piper_procs), 0)
+
+                    # Foreground playback is NOT gated by readiness.
+                    unavail_txt = pid_pane.spoken_text(app.ctx, lang="cs")
+                    app._hit(app.clock_rect.center)
+                    self.assertTrue(app.reader.wait_idle(2.0))
+                    self.assertEqual([p.stdin_text for p in factory.piper_procs], [unavail_txt])
+                    self.assertEqual(len(factory.aplay_procs), 1)
+                    Path(app.reader._wav(unavail_txt, "cs")).unlink()
+
+                    # Actual failed poll marks alerts_ready=True and warms alerts_unavailable.
+                    with patch("sources.pid.requests.get", side_effect=requests.ConnectionError("offline")):
+                        app.pid._poll_alerts_once()
+                    self.assertTrue(app.pid.alerts_ready)
+                    self.assertEqual(app.pid.alerts_snapshot(), ([], False))
+                    app.pregen_all()
+                    self.assertTrue(app.reader.wait_idle(2.0))
+                    self.assertTrue(app.reader.has(unavail_txt, "cs"))
+                    starts_after_pid = len(factory.piper_procs)
+
+                    # Health stays suppressed while all or any service has ok=None across render + ticks.
+                    app._pick_pane(health_idx)
+                    app.draw(screen, now)
+                    wall[0] += 1.0
+                    app.draw(screen, now)
+                    app.health._statuses["Svc A"] = {
+                        "ok": True, "status": 200, "local": True,
+                        "url": "http://127.0.0.1:1", "checked_at": datetime.now(),
+                    }
+                    app.draw(screen, now)
+                    wall[0] += 1.0
+                    app.draw(screen, now)
+                    app.pregen_all()
+                    self.assertTrue(app.reader.wait_idle(2.0))
+                    self.assertEqual(len(factory.piper_procs), starts_after_pid)
+
+                    # Foreground playback on Health still works while one service is ok=None.
+                    partial_health_txt = health_pane.spoken_text(app.ctx, lang="cs")
+                    app._hit(app.clock_rect.center)
+                    self.assertTrue(app.reader.wait_idle(2.0))
+                    self.assertEqual(factory.piper_procs[-1].stdin_text, partial_health_txt)
+                    self.assertEqual(len(factory.aplay_procs), 2)
+
+                    # Once all services have non-None ok (True/False), background warming runs.
+                    app.health._statuses["Svc B"] = {
+                        "ok": False, "status": None, "local": False,
+                        "url": "http://127.0.0.1:2", "checked_at": datetime.now(),
+                    }
+                    full_health_txt = health_pane.spoken_text(app.ctx, lang="cs")
+                    wall[0] += 1.0
+                    app.draw(screen, now)
+                    self.assertTrue(app.reader.wait_idle(2.0))
+                    self.assertTrue(app.reader.has(full_health_txt, "cs"))
+
+                # Demo mode and simple fakes without alerts_ready remain ready.
+                app.pid.set_mock(True)
+                self.assertTrue(app.pid.alerts_ready)
+                self.assertTrue(pid_pane.pregen_ready({"pid": object()}))
+                class FakeHealth:
+                    def snapshot(self):
+                        return [{"name": "Fake", "ok": True}]
+                self.assertTrue(health_pane.pregen_ready({"health": FakeHealth()}))
+                app.reader.set_enabled(False)
+                self.assertTrue(app.reader.wait_idle(2.0))
+
+    def test_s10_bg_retry_cooldown_exponential_bounded_cancellation_fg_bypass_and_reset(self):
+        factory = FakePopenFactory()
+        clock = FakeClock(100.0)
+        cancel_gate = threading.Event()
+        # Fail #1 (rc=2), success on unrelated key, fail #2 (timeout), fail #3 (OSError),
+        # then cancel_gate bg job + fg play + re-queued cancelled job, then fg bypass success,
+        # then fail after reset.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p1, p2, p3, p4, p5 = self._patch_reader_env(root, factory)
+            with p1, p2, p3, p4, p5:
+                r = reader.Reader()
+                r._clock = clock
+                text_a = "Failing summary alpha."
+                text_b = "Healthy summary beta."
+                text_c = "Cancelled summary gamma."
+                key_a = r._audio_key(text_a, "cs")
+
+                # 1. Background non-zero exit triggers base cooldown.
+                factory.queue_piper(returncode=2)
+                r.pregen(text_a, "cs", slot=("weather", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(r.stats["failed"], 1)
+                self.assertEqual(len(factory.piper_procs), 1)
+
+                # Retry before base cooldown expires is suppressed; unrelated key still runs.
+                clock.advance(reader.BG_RETRY_BASE - 1.0)
+                r.pregen(text_a, "cs", slot=("weather", None, "cs"))
+                r.pregen(text_b, "cs", slot=("health", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 2)
+                self.assertEqual(factory.piper_procs[1].stdin_text, text_b)
+                self.assertGreaterEqual(r.stats["cooldown_skips"], 1)
+
+                # 2. Once base cooldown expires, retry runs; timeout doubles cooldown (2x base).
+                clock.advance(1.0)
+                factory.queue_piper(raise_timeout=True)
+                r.pregen(text_a, "cs", slot=("weather", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(r.stats["timeouts"], 1)
+                self.assertEqual(len(factory.piper_procs), 3)
+
+                clock.advance(reader.BG_RETRY_BASE)
+                r.pregen(text_a, "cs", slot=("weather", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 3)
+
+                # 3. After 2x base, retry runs; OSError doubles again, and delay is bounded by BG_RETRY_MAX.
+                clock.advance(reader.BG_RETRY_BASE)
+                factory.queue_piper(raise_oserror=True)
+                r.pregen(text_a, "cs", slot=("weather", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(r.stats["failed"], 2)
+                self.assertEqual(r._bg_cooldowns[key_a]["failures"], 3)
+                with r._cond:
+                    r._bg_cooldowns[key_a]["failures"] = 12
+                    r._record_cooldown_locked(key_a)
+                    bounded_delay = r._bg_cooldowns[key_a]["until"] - clock()
+                self.assertLessEqual(bounded_delay, reader.BG_RETRY_MAX)
+                self.assertEqual(bounded_delay, reader.BG_RETRY_MAX)
+
+                # 4. Cancellation (preemption) does NOT trigger cooldown.
+                factory.queue_piper(gate=cancel_gate)
+                r.pregen(text_c, "cs", slot=("pid", None, "cs"))
+                self._wait_for_len(factory.piper_procs, 4)
+                self.assertTrue(factory.piper_procs[3].started.wait(2.0))
+                r.play("Urgent interrupt.", pane_id="departures")
+                cancel_gate.set()
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertNotIn(r._audio_key(text_c, "cs"), r._bg_cooldowns)
+                self.assertTrue(r.has(text_c, "cs"))
+
+                # 5. Foreground play bypasses active cooldown and success resets backoff to base.
+                starts_before_fg = len(factory.piper_procs)
+                r.play(text_a, pane_id="weather")
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), starts_before_fg + 1)
+                self.assertTrue(r.has(text_a, "cs"))
+                self.assertNotIn(key_a, r._bg_cooldowns)
+
+                # Removing WAV and failing once restarts at base cooldown, not max.
+                Path(r._wav(text_a, "cs")).unlink()
+                factory.queue_piper(returncode=1)
+                r.pregen(text_a, "cs", slot=("weather", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(r._bg_cooldowns[key_a]["failures"], 1)
+                self.assertEqual(r._bg_cooldowns[key_a]["until"] - clock(), reader.BG_RETRY_BASE)
+
+    def test_s10_bg_cooldown_covers_makedirs_and_replace_cleanup_and_excludes_cancel_and_playback(self):
+        factory = FakePopenFactory()
+        clock = FakeClock(100.0)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p1, p2, p3, p4, p5 = self._patch_reader_env(root, factory)
+            with p1, p2, p3, p4, p5:
+                r = reader.Reader()
+                r._clock = clock
+                cache_dir = root / "tts_cache"
+
+                # 1. os.makedirs OSError records cooldown once and suppresses retries across 5 ticks.
+                text_mkdir = "Mkdir failing summary."
+                key_mkdir = r._audio_key(text_mkdir, "cs")
+                mkdir_calls = [0]
+
+                def fail_makedirs(*a, **kw):
+                    mkdir_calls[0] += 1
+                    raise OSError("cache dir unavailable")
+
+                with patch.object(reader.os, "makedirs", side_effect=fail_makedirs):
+                    for _ in range(5):
+                        r.pregen(text_mkdir, "cs", slot=("weather", None, "cs"))
+                        self.assertTrue(r.wait_idle(2.0))
+                        clock.advance(1.0)
+                self.assertEqual(mkdir_calls[0], 1)
+                self.assertEqual(r.stats["failed"], 1)
+                self.assertEqual(r._bg_cooldowns[key_mkdir]["failures"], 1)
+                self.assertEqual(r._bg_cooldowns[key_mkdir]["until"], 100.0 + reader.BG_RETRY_BASE)
+                self.assertNotIn(("weather", None, "cs"), r._slot_pins)
+                self.assertEqual(len(factory.piper_procs), 0)
+                self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+                # 2. os.replace OSError records cooldown once, cleans up .tmp, suppresses retries, then recovers.
+                text_replace = "Replace failing summary."
+                key_replace = r._audio_key(text_replace, "cs")
+                replace_calls = [0]
+                t_replace = clock()
+
+                def fail_replace(*a, **kw):
+                    replace_calls[0] += 1
+                    raise OSError("replace failed")
+
+                with patch.object(reader.os, "replace", side_effect=fail_replace):
+                    for _ in range(5):
+                        r.pregen(text_replace, "cs", slot=("health", None, "cs"))
+                        self.assertTrue(r.wait_idle(2.0))
+                        clock.advance(1.0)
+                self.assertEqual(replace_calls[0], 1)
+                self.assertEqual(len(factory.piper_procs), 1)
+                self.assertEqual(r.stats["published"], 0)
+                self.assertEqual(r.stats["failed"], 2)
+                self.assertEqual(r._bg_cooldowns[key_replace]["failures"], 1)
+                self.assertEqual(r._bg_cooldowns[key_replace]["until"], t_replace + reader.BG_RETRY_BASE)
+                self.assertFalse(r.has(text_replace, "cs"))
+                self.assertNotIn(("health", None, "cs"), r._slot_pins)
+                self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+                # Once cooldown expires and os.replace works again, retry succeeds cleanly.
+                clock.now = t_replace + reader.BG_RETRY_BASE
+                r.pregen(text_replace, "cs", slot=("health", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertTrue(r.has(text_replace, "cs"))
+                self.assertNotIn(key_replace, r._bg_cooldowns)
+                self.assertEqual(r.stats["published"], 1)
+                self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+                # 3. Cancelled bg communicate OSError does NOT record cooldown or increment failed.
+                text_cancel = "Cancelled broken pipe summary."
+                key_cancel = r._audio_key(text_cancel, "cs")
+                cancel_gate = threading.Event()
+                factory.queue_piper(gate=cancel_gate)
+
+                def broken_pipe_on_kill_popen(args, **kw):
+                    proc = factory(args, **kw)
+                    if "-f" in args:
+                        orig_comm = proc.communicate
+
+                        def comm_raise_on_kill(input_bytes=None, timeout=None):
+                            orig_comm(input_bytes, timeout=timeout)
+                            if proc.killed:
+                                raise OSError("broken pipe after kill")
+                            return b"", b""
+
+                        proc.communicate = comm_raise_on_kill
+                    return proc
+
+                failed_before_cancel = r.stats["failed"]
+                with patch.object(reader.subprocess, "Popen", side_effect=broken_pipe_on_kill_popen):
+                    r.pregen(text_cancel, "cs", slot=("pid", None, "cs"))
+                    self._wait_for_len(factory.piper_procs, 3)
+                    self.assertTrue(factory.piper_procs[2].started.wait(2.0))
+                    r.stop(reason="test_cancel")
+                    cancel_gate.set()
+                    self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(r.stats["failed"], failed_before_cancel)
+                self.assertGreaterEqual(r.stats["cancelled"], 1)
+                self.assertNotIn(key_cancel, r._bg_cooldowns)
+                self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+                # 4. Playback (aplay) OSError on promoted bg job does NOT record synthesis cooldown.
+                text_play_err = "Promoted playback error summary."
+                key_play_err = r._audio_key(text_play_err, "cs")
+                play_gate = threading.Event()
+                factory.queue_piper(gate=play_gate)
+                factory.queue_aplay(raise_oserror=True)
+                r.pregen(text_play_err, "cs", slot=("departures", 0, "cs"))
+                self._wait_for_len(factory.piper_procs, 4)
+                self.assertTrue(factory.piper_procs[3].started.wait(2.0))
+                r.play(text_play_err, pane_id="departures")
+                play_gate.set()
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertTrue(r.has(text_play_err, "cs"))
+                self.assertNotIn(key_play_err, r._bg_cooldowns)
+                self.assertEqual(r.status(), (None, None))
+                self.assertEqual(r.stats["failed"], failed_before_cancel + 1)
+
+    def test_s10_app_language_switch_drops_obsolete_pending_language(self):
+        pygame.init()
+        screen = pygame.display.set_mode((800, 480))
+        factory = FakePopenFactory()
+        blocker = threading.Event()
+        factory.queue_piper(gate=blocker)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p1, p2, p3, p4, p5 = self._patch_reader_env(root, factory)
+            with p1, p2, p3, p4, p5, patch("app.main.ROOT", folder):
+                app = App(self.cfg, mock_pid=False)
+                now = datetime(2026, 12, 16, 12, 0, tzinfo=app.tz)
+                self._set_weather(app, temp=11, feels=9, wind=4, code=0)
+                app.pid._feeds = {"mimoradnosti": [], "vyluky": []}
+                settings_idx = next(i for i, p in enumerate(app.panes) if p.id == "settings")
+                settings_pane = app.panes[settings_idx]
+
+                # Render Settings -> weather refresh triggers pregen_all() in Czech.
+                app._pick_pane(settings_idx)
+                app.draw(screen, now)
+                self._wait_for_len(factory.piper_procs, 1)
+                self.assertTrue(factory.piper_procs[0].started.wait(2.0))
+                pid_cs_txt = app.panes[1].spoken_text(app.ctx, lang="cs")
+                self.assertTrue(app.reader.is_scheduled(pid_cs_txt, "cs", slot=("pid", None, "cs")))
+
+                # Switch language cs -> en while Czech Weather is running: pending Czech PID is dropped!
+                app._hit(next(r.center for code, r in settings_pane._lang_rects if code == "en"))
+                self.assertEqual(app.reader.lang, "en")
+                self.assertFalse(app.reader.is_scheduled(pid_cs_txt, "cs", slot=("pid", None, "cs")))
+
+                blocker.set()
+                self.assertTrue(app.reader.wait_idle(2.0))
+                # Only the already-running Czech job + English summaries ran; pending Czech PID never ran.
+                self.assertFalse(app.reader.has(pid_cs_txt, "cs"))
+                self.assertTrue(app.reader.has(app.panes[0].spoken_text(app.ctx, lang="en"), "en"))
+                self.assertTrue(app.reader.has(app.panes[1].spoken_text(app.ctx, lang="en"), "en"))
+                app.reader.set_enabled(False)
+                self.assertTrue(app.reader.wait_idle(2.0))
+
+    def test_s10_prune_pins_active_summaries_on_cache_hit_releases_obsolete_and_enforces_hard_cap(self):
+        factory = FakePopenFactory()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Cap fits 2 files of ~30 bytes each, not 3.
+            p1, p2, p3, p4, p5 = self._patch_reader_env(root, factory, cache_cap=65)
+            with p1, p2, p3, p4, p5:
+                r = reader.Reader()
+                active_txt = "Active weather summary ok."   # RIFF + 26 = 30 bytes
+                stale_txt = "Stale unpinned summary ok."    # RIFF + 26 = 30 bytes
+                new_txt = "Brand new departure ready."      # RIFF + 26 = 30 bytes
+                newest_txt = "Newest summary beats cap!!"   # RIFF + 26 = 30 bytes
+
+                active_wav = Path(r._wav(active_txt, "cs"))
+                stale_wav = Path(r._wav(stale_txt, "cs"))
+                active_wav.write_bytes(b"RIFF" + active_txt.encode("utf-8"))
+                stale_wav.write_bytes(b"RIFF" + stale_txt.encode("utf-8"))
+                os.utime(active_wav, (1, 1))
+                os.utime(stale_wav, (500, 500))
+
+                # Cache hits pin active summary in memory without extra os.utime disk writes.
+                with patch.object(reader.os, "utime") as mock_utime:
+                    r.pregen(active_txt, "cs", slot=("weather", None, "cs"))
+                    r.play(active_txt, pane_id="weather")
+                    self.assertTrue(r.wait_idle(2.0))
+                    self.assertEqual(mock_utime.call_count, 0)
+
+                # Publishing new_txt triggers prune: unpinned newer stale_wav evicted before pinned older active_wav.
+                r.pregen(new_txt, "cs", slot=("departures", 0, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertTrue(active_wav.exists())
+                self.assertTrue(Path(r._wav(new_txt, "cs")).exists())
+                self.assertFalse(stale_wav.exists())
+
+                # Releasing weather pin allows active_wav to be evicted on next publish.
+                r.pregen("", "cs", slot=("weather", None, "cs"))
+                r.pregen(newest_txt, "cs", slot=("pid", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertFalse(active_wav.exists())
+                self.assertTrue(Path(r._wav(new_txt, "cs")).exists())
+                self.assertTrue(Path(r._wav(newest_txt, "cs")).exists())
+
+                # Hard cap enforced even when all files are pinned, protecting newest last.
+                with patch.object(reader, "CACHE_CAP", 35):
+                    overflow_txt = "Final newest summary cap!!"  # 30 bytes
+                    r.pregen(overflow_txt, "cs", slot=("health", None, "cs"))
+                    self.assertTrue(r.wait_idle(2.0))
+                    wav_files = list((root / "tts_cache").glob("*.wav"))
+                    total_bytes = sum(f.stat().st_size for f in wav_files)
+                    self.assertLessEqual(total_bytes, 35)
+                    self.assertEqual(wav_files, [Path(r._wav(overflow_txt, "cs"))])
+
+    def test_s10_cold_multi_sentence_reuses_cached_parts_in_fg_and_bg_preserving_whole_and_promotion(self):
+        factory = FakePopenFactory()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p1, p2, p3, p4, p5 = self._patch_reader_env(root, factory)
+            with p1, p2, p3, p4, p5:
+                r = reader.Reader()
+                text = "First sentence is long enough. Second sentence is also long enough."
+                parts = reader._split_sentences(text)
+                self.assertEqual(len(parts), 2)
+
+                # 1. Cold foreground play synthesizes and caches sentence parts.
+                r.play(text, pane_id="weather")
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 2)
+                self.assertEqual(len(factory.aplay_procs), 2)
+                self.assertFalse(Path(r._wav(text, "cs")).exists())
+                self.assertTrue(all(Path(r._wav(p, "cs")).exists() for p in parts))
+                self.assertTrue(r.has(text, "cs"))
+
+                # 2. Background pregen sees cached parts -> 0 duplicate Piper synthesis.
+                r.pregen(text, "cs", slot=("weather", None, "cs"))
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 2)
+
+                # 3. Subsequent foreground play reuses both cached parts -> 0 new Piper starts.
+                r.play(text, pane_id="weather")
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 2)
+                self.assertEqual(len(factory.aplay_procs), 4)
+
+                # 4. Shared first sentence + new second sentence reuses cached part 1 -> only 1 Piper start.
+                text2 = "First sentence is long enough. Brand new second sentence arrives."
+                r.play(text2, pane_id="weather")
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), 3)
+                self.assertEqual(factory.piper_procs[2].stdin_text, "Brand new second sentence arrives.")
+                self.assertEqual(len(factory.aplay_procs), 6)
+
+                # 5. Pending bg job dropped by worker when parts become cached via foreground play.
+                blocker = threading.Event()
+                factory.queue_piper(gate=blocker)
+                text3 = "Third summary opening clause. Third summary closing clause."
+                r.pregen("Worker blocker text.", "cs", slot=("health", None, "cs"))
+                self._wait_for_len(factory.piper_procs, 4)
+                self.assertTrue(factory.piper_procs[3].started.wait(2.0))
+                r.pregen(text3, "cs", slot=("pid", None, "cs"))
+                self.assertTrue(r.is_scheduled(text3, "cs", slot=("pid", None, "cs")))
+                r.play(text3, pane_id="pid")
+                blocker.set()
+                self.assertTrue(r.wait_idle(2.0))
+                # Worker synthesized blocker (killed), text3's 2 parts, and re-queued blocker — never whole text3!
+                synth_texts = [p.stdin_text for p in factory.piper_procs[4:]]
+                self.assertNotIn(text3, synth_texts)
+                self.assertEqual(synth_texts[:2], reader._split_sentences(text3))
+
+                # 6. Whole-file hit still plays as a single file with 0 Piper starts.
+                whole_txt = "Whole file cached first clause. Whole file cached second clause."
+                Path(r._wav(whole_txt, "cs")).write_bytes(b"RIFFwhole")
+                starts_before = len(factory.piper_procs)
+                aplays_before = len(factory.aplay_procs)
+                r.play(whole_txt, pane_id="weather")
+                self.assertTrue(r.wait_idle(2.0))
+                self.assertEqual(len(factory.piper_procs), starts_before)
+                self.assertEqual(len(factory.aplay_procs), aplays_before + 1)
+                self.assertEqual(factory.aplay_procs[-1].wav_path, r._wav(whole_txt, "cs"))
 
 
 if __name__ == "__main__":

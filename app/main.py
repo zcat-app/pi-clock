@@ -230,25 +230,24 @@ class App:
         settings_store.save(root, self.settings)
 
     def pregen_all(self):
-        """Warm every pane's spoken audio: ACTIVE language first (what a
-        tap would play), then the second language in the background so a
-        future switch isn't cold. Coalesced by pane/stop/language without
-        mutating active language state."""
+        """Warm every ready pane's spoken audio for the active language only.
+        Coalesced by pane/stop/language without mutating active language state."""
         if not self.reader.enabled:
             return
         active_lang = self.settings.get("lang", "cs")
-        langs = [active_lang, "en" if active_lang == "cs" else "cs"]
-        for lang in langs:
-            for pane in self.panes:
-                if pane.manual_only:
-                    continue
-                try:
-                    txt = pane.spoken_text(self.ctx, lang=lang)
-                    self.reader.pregen(
-                        txt, lang, active_lang=active_lang, slot=pane.speech_slot(lang)
-                    )
-                except Exception:
-                    pass
+        if hasattr(self.reader, "drop_pending_other_langs"):
+            self.reader.drop_pending_other_langs(active_lang)
+        for pane in self.panes:
+            if pane.manual_only:
+                continue
+            try:
+                text_fn = getattr(pane, "pregen_text", pane.spoken_text)
+                txt = text_fn(self.ctx, lang=active_lang)
+                self.reader.pregen(
+                    txt, active_lang, active_lang=active_lang, slot=pane.speech_slot(active_lang)
+                )
+            except Exception:
+                pass
 
     def start_sources(self):
         self.weather.start()
@@ -346,7 +345,7 @@ class App:
         if self._last_pane is not None and self._last_pane.id != active.id:
             self._on_pane_change(self._last_pane, active, self.rot.last_transition == "manual")
         self._last_pane = active
-        # keep both languages warm: retry pregen whenever weather data
+        # keep active language warm: retry pregen whenever weather data
         # changes (also recovers jobs lost to interruptions)
         wf = self.weather.fetched_at
         if wf != getattr(self, "_last_wf", None):
