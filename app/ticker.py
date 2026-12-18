@@ -3,7 +3,7 @@ import time
 import pygame
 
 from app import theme, ui
-from app.i18n import t, wmo_desc
+from app.i18n import format_countdown, t, wmo_desc
 
 
 def entries(weather, pid, lang):
@@ -38,7 +38,7 @@ def entries(weather, pid, lang):
                 info.append(dict(id=f"stop-{idx}", text=name + " · " + t(lang, key),
                                  pane="departures", stop=idx, emergency=False))
             for i, dep in enumerate(rows):
-                when = t(lang, "cancelled") if dep.get("canceled") else t(lang, "now") if dep["minutes"] <= 0 else f"{dep['minutes']} min"
+                when = format_countdown(dep.get("minutes"), lang, canceled=bool(dep.get("canceled")))
                 text = f"{name} · {dep['line']} {t(lang, 'towards')} {dep.get('headsign') or '—'} · {when}"
                 info.append(dict(id=f"stop-{idx}-{i}", text=text, pane="departures", stop=idx, emergency=False))
     alerts, alerts_complete = pid.alerts_snapshot()

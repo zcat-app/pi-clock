@@ -21,6 +21,8 @@ Obtain an API key from the [Golemio developer portal](https://developer.golemio.
 
 The device polls each configured stop, including when another pane is visible. The displayed destination comes from the trip headsign. A secondary usual destination estimated from PID GTFS can differ on branches or diversions. Scheduled times substitute for unavailable predictions. The clock reads up to two trips, including cancellations.
 
+The departure board looks six hours ahead, including across midnight. A longer gap in service can still leave the board empty. The board and ticker show waits of an hour or more in hours and minutes, such as `3 h 54 min`. In that window, speech includes the wait and the departure time when available.
+
 ## Privacy
 
 Normal operation sends forecast coordinates to Open-Meteo and contacts configured health endpoints. Public PID incident and planned disruption feeds can be fetched even when departure boards are disabled. Enabling departure boards sends the key and stop queries to Golemio and enables PID GTFS downloads. Speech runs locally after setup.

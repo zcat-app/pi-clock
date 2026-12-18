@@ -1,7 +1,7 @@
 """Drawing primitives and shared controls for independent screen renderers."""
 import pygame
 from app import theme, ui
-from app.i18n import t
+from app.i18n import format_countdown, t
 
 def label(surf, value, size, rect, color=None, bold=False, align="left", shrink=False):
     """Fit one text line inside its assigned cell without touching neighbours.
@@ -166,9 +166,7 @@ def number(value):
 
 
 def departure_when(dep, lang):
-    if dep.get("canceled"):
-        return t(lang, "cancelled")
-    return t(lang, "now") if dep["minutes"] <= 0 else f"{dep['minutes']} min"
+    return format_countdown(dep.get("minutes"), lang, canceled=bool(dep.get("canceled")))
 
 
 def badge(surf, dep, rect):

@@ -5,7 +5,7 @@ import pygame
 from urllib.parse import urlparse
 
 from . import theme, ui
-from .i18n import t
+from .i18n import format_countdown, t
 from tts import texts
 
 _ROW_CACHE_MAX_ENTRIES = 32
@@ -704,47 +704,55 @@ class DeparturesPane(Pane):
         x = _line_badge(surf, x, cy, dep["line"], dep["type"], rh) + 12
         if dep["substitute"]:
             x = ui.chip(surf, t(lang, "substitute"), int(rh * 0.20), (x, cy - 11), theme.AMBER).right + 10
-        term = self._pid.terminal_for(dep)
+        term = self._pid.terminal_for(dep) if self._pid is not None else None
         txt = dep["headsign"] or "—"
         extra = ""
         if term and dep["headsign"] and dep["headsign"] != term:
             extra = t(lang, "usual_terminal", term)
         if dep["night"]:
             txt = "☾ " + txt
-        if dep.get("canceled"):
+        canceled = bool(dep.get("canceled"))
+        if canceled:
             txt = txt + "  · " + t(lang, "cancelled")
             main_col = theme.DIM
         else:
             main_col = theme.FG
-        reserve = 205
-        room = rr_.right - reserve - x
-        while hf.size(txt)[0] > room and len(txt) > 3:
-            txt = txt[:-2] + "…"
-        surf.blit(hf.render(txt, True, main_col), (x, cy - hf.get_height() // 2))
-        if extra and not dep.get("canceled"):
-            ex_x = x + hf.size(txt)[0] + 8
-            while df.size(extra)[0] > rr_.right - reserve - ex_x and len(extra) > 5:
-                extra = extra[:-2] + "…"
-            surf.blit(df.render(extra, True, theme.AMBER), (ex_x, cy - df.get_height() // 2))
-        m = dep["minutes"]
-        if dep.get("canceled"):
-            dtxt = t(lang, "cancelled")
-            surf.blit(df.render(dtxt, True, theme.RED),
-                      (rr_.right - 14 - df.size(dtxt)[0], cy - df.get_height() // 2))
+        m = dep.get("minutes")
+        if canceled:
+            ctext = t(lang, "cancelled")
+            right_w = 14 + df.size(ctext)[0]
+        else:
+            mtxt = format_countdown(m, lang)
+            time_txt = dep.get("time")
+            delay_txt = f"+{dep['delay_min']}" if dep.get("delay_min") else None
+            right_w = 14 + mf.size(mtxt)[0]
+            if time_txt:
+                right_w += 8 + df.size(time_txt)[0]
+            if delay_txt:
+                right_w += 8 + df.size(delay_txt)[0]
+        limit_x = rr_.right - right_w - 12
+        room = max(0, limit_x - x)
+        txt = ui.fit_text(txt, hf, room)
+        if txt:
+            surf.blit(hf.render(txt, True, main_col), (x, cy - hf.get_height() // 2))
+        if extra and not canceled:
+            ex_x = x + (hf.size(txt)[0] + 8 if txt else 0)
+            extra = ui.fit_text(extra, df, limit_x - ex_x)
+            if extra and extra != "…":
+                surf.blit(df.render(extra, True, theme.AMBER), (ex_x, cy - df.get_height() // 2))
+        if canceled:
+            surf.blit(df.render(ctext, True, theme.RED),
+                      (rr_.right - 14 - df.size(ctext)[0], cy - df.get_height() // 2))
             return
-        mtxt = t(lang, "now") if (m is not None and m <= 0) else (f"{m} min" if m is not None else "—")
         mcol = theme.FG if (m is None or m > 3) else theme.GREEN
-        surf.blit(mf.render(mtxt, True, mcol),
-                  (rr_.right - 14 - mf.size(mtxt)[0], cy - mf.get_height() // 2))
         mx = rr_.right - 14 - mf.size(mtxt)[0]
-        if dep.get("time"):
-            surf.blit(df.render(dep["time"], True, theme.DIM),
-                      (mx - 8 - df.size(dep["time"])[0], cy - df.get_height() // 2))
-            mx = mx - 8 - df.size(dep["time"])[0]
-        if dep["delay_min"]:
-            dtxt = f"+{dep['delay_min']}"
-            surf.blit(df.render(dtxt, True, theme.AMBER),
-                      (mx - 8 - df.size(dtxt)[0], cy - df.get_height() // 2))
+        surf.blit(mf.render(mtxt, True, mcol), (mx, cy - mf.get_height() // 2))
+        if time_txt:
+            mx = mx - 8 - df.size(time_txt)[0]
+            surf.blit(df.render(time_txt, True, theme.DIM), (mx, cy - df.get_height() // 2))
+        if delay_txt:
+            mx = mx - 8 - df.size(delay_txt)[0]
+            surf.blit(df.render(delay_txt, True, theme.AMBER), (mx, cy - df.get_height() // 2))
 
 
 def _flag(surf, rect, code):

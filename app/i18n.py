@@ -116,6 +116,24 @@ def t(lang, key, *fmt):
     return s.format(*fmt) if fmt else s
 
 
+def format_countdown(minutes, lang="cs", *, canceled=False):
+    """Compact departure countdown: 'teď'/'now', '59 min', '1 h', '3 h 54 min'."""
+    if canceled:
+        return t(lang, "cancelled")
+    if minutes is None or isinstance(minutes, bool):
+        return "—"
+    try:
+        minutes = int(minutes)
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    if minutes <= 0:
+        return t(lang, "now")
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, rem = divmod(minutes, 60)
+    return f"{hours} h" if rem == 0 else f"{hours} h {rem} min"
+
+
 def localized_date(d: date, lang: str) -> str:
     if lang == "en":
         return f"{_W['en'][d.weekday()]}, {_M['en'][d.month - 1]} {d.day}, {d.year}"

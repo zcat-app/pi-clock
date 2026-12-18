@@ -127,11 +127,34 @@ def _cs_minutes_acc(minutes):
     return f"{_spell_cs(n)} minut"
 
 
+def _cs_hours_acc(hours):
+    n = abs(int(hours))
+    if n == 1:
+        return "jednu hodinu"
+    if n == 2:
+        return "dvě hodiny"
+    if 3 <= n <= 4:
+        return f"{_spell_cs(n)} hodiny"
+    return f"{_spell_cs(n)} hodin"
+
+
+def _cs_duration_acc(minutes):
+    hours, rem = divmod(minutes, 60)
+    if rem == 0:
+        return _cs_hours_acc(hours)
+    return f"{_cs_hours_acc(hours)} a {_cs_minutes_acc(rem)}"
+
+
 def _cs_timing_clause(dep):
     raw_time = dep.get("time")
-    if raw_time and (not isinstance(raw_time, str) or raw_time.strip()):
-        return _format_cs_time_clause(raw_time)
+    has_time = bool(raw_time) and (not isinstance(raw_time, str) or bool(raw_time.strip()))
+    time_clause = _format_cs_time_clause(raw_time) if has_time else ""
     mins = _parse_int(dep.get("minutes"))
+    if mins is not None and 60 <= mins <= 360:
+        dur_clause = "za " + _cs_duration_acc(mins)
+        return f"{dur_clause} {time_clause}" if time_clause else dur_clause
+    if time_clause:
+        return time_clause
     if mins is None:
         return ""
     return "za " + _cs_minutes_acc(mins)
@@ -167,6 +190,18 @@ def _cs_minutes(n):
 def _en_minutes(n):
     n = abs(int(n))
     return "1 minute" if n == 1 else f"{n} minutes"
+
+
+def _en_hours(n):
+    n = abs(int(n))
+    return "1 hour" if n == 1 else f"{n} hours"
+
+
+def _en_duration(minutes):
+    hours, rem = divmod(minutes, 60)
+    if rem == 0:
+        return _en_hours(hours)
+    return f"{_en_hours(hours)} and {_en_minutes(rem)}"
 
 
 def _stale_prefix(snap, lang):
@@ -210,8 +245,9 @@ def weather_text(snap, lang="cs"):
 def departures_text(deps, lang="cs", *, raw_cs=False):
     """Announce the first two trips, including cancellations and known times.
 
-    Czech defaults to spoken pronunciation normalization (S07). Pass raw_cs=True
-    only for historical R01 experiment controls. English output is unchanged.
+    Czech defaults to spoken pronunciation normalization (S07). Both languages
+    announce hour+minute durations for 60..360 min departures (retaining clock
+    time when given). Pass raw_cs=True only for historical R01 experiment controls.
     """
     if not deps:
         return ""
@@ -222,13 +258,26 @@ def departures_text(deps, lang="cs", *, raw_cs=False):
         return ""
 
     def when(d):
+        if lang == "en":
+            raw_time = d.get("time")
+            has_time = bool(raw_time) and (not isinstance(raw_time, str) or bool(raw_time.strip()))
+            time_val = raw_time.strip() if isinstance(raw_time, str) else raw_time
+            time_clause = f"at {time_val}" if has_time else ""
+            mins = _parse_int(d.get("minutes"))
+            if mins is not None and 60 <= mins <= 360:
+                dur_clause = "in " + _en_duration(mins)
+                return f"{dur_clause} {time_clause}" if time_clause else dur_clause
+            if time_clause:
+                return time_clause
+            if mins is None:
+                return ""
+            return "in " + _en_minutes(mins)
         if d.get("time"):
-            return ("at " if lang == "en" else "v ") + d["time"]
+            return "v " + d["time"]
         m = d.get("minutes")
         if m is None:
             return ""
-        return ("in " if lang == "en" else "za ") + (
-            _en_minutes(m) if lang == "en" else _cs_minutes(m))
+        return "za " + _cs_minutes(m)
 
     parts = []
     for departure in rows:

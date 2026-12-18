@@ -424,7 +424,7 @@ class PidSource:
         try:
             r = requests.get(
                 API,
-                params={"names": stop["name"], "limit": 12},
+                params={"names": stop["name"], "limit": 12, "minutesAfter": 360},
                 headers={"X-Access-Token": self.api_key},
                 timeout=12,
             )
