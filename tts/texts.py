@@ -148,15 +148,13 @@ def _cs_duration_acc(minutes):
 def _cs_timing_clause(dep):
     raw_time = dep.get("time")
     has_time = bool(raw_time) and (not isinstance(raw_time, str) or bool(raw_time.strip()))
-    time_clause = _format_cs_time_clause(raw_time) if has_time else ""
+    if has_time:
+        return _format_cs_time_clause(raw_time)
     mins = _parse_int(dep.get("minutes"))
-    if mins is not None and 60 <= mins <= 360:
-        dur_clause = "za " + _cs_duration_acc(mins)
-        return f"{dur_clause} {time_clause}" if time_clause else dur_clause
-    if time_clause:
-        return time_clause
     if mins is None:
         return ""
+    if 60 <= mins <= 360:
+        return "za " + _cs_duration_acc(mins)
     return "za " + _cs_minutes_acc(mins)
 
 
@@ -245,9 +243,10 @@ def weather_text(snap, lang="cs"):
 def departures_text(deps, lang="cs", *, raw_cs=False):
     """Announce the first two trips, including cancellations and known times.
 
-    Czech defaults to spoken pronunciation normalization (S07). Both languages
-    announce hour+minute durations for 60..360 min departures (retaining clock
-    time when given). Pass raw_cs=True only for historical R01 experiment controls.
+    Czech defaults to spoken pronunciation normalization (S07). Clock time
+    always takes precedence when available (S09); both languages fall back to
+    hour+minute durations for 60..360 min departures only when time is missing.
+    Pass raw_cs=True only for historical R01 experiment controls.
     """
     if not deps:
         return ""
@@ -261,16 +260,14 @@ def departures_text(deps, lang="cs", *, raw_cs=False):
         if lang == "en":
             raw_time = d.get("time")
             has_time = bool(raw_time) and (not isinstance(raw_time, str) or bool(raw_time.strip()))
-            time_val = raw_time.strip() if isinstance(raw_time, str) else raw_time
-            time_clause = f"at {time_val}" if has_time else ""
+            if has_time:
+                time_val = raw_time.strip() if isinstance(raw_time, str) else raw_time
+                return f"at {time_val}"
             mins = _parse_int(d.get("minutes"))
-            if mins is not None and 60 <= mins <= 360:
-                dur_clause = "in " + _en_duration(mins)
-                return f"{dur_clause} {time_clause}" if time_clause else dur_clause
-            if time_clause:
-                return time_clause
             if mins is None:
                 return ""
+            if 60 <= mins <= 360:
+                return "in " + _en_duration(mins)
             return "in " + _en_minutes(mins)
         if d.get("time"):
             return "v " + d["time"]

@@ -148,16 +148,18 @@ class OvernightPidFetchTests(unittest.TestCase):
             [(d["line"], d["minutes"], d["time"]) for d in snap_after["departures"]],
             [("91", 59, "00:59"), ("91", 233, "03:53"), ("22", 359, "05:59")],
         )
-        self.assertEqual(
-            texts.departures_text(snap_before["departures"], "cs"),
-            "Odjezdy: linka devadesát jedna směr Divoká Šárka za jednu hodinu v nula padesát devět, "
-            "linka devadesát jedna směr Divoká Šárka za tři hodiny a padesát čtyři minut ve tři padesát tři.",
+        expected_cs = (
+            "Odjezdy: linka devadesát jedna směr Divoká Šárka v nula padesát devět, "
+            "linka devadesát jedna směr Divoká Šárka ve tři padesát tři."
         )
-        self.assertEqual(
-            texts.departures_text(snap_before["departures"], "en"),
-            "Departures: line 91 to Divoká Šárka in 1 hour at 00:59, "
-            "line 91 to Divoká Šárka in 3 hours and 54 minutes at 03:53.",
+        expected_en = (
+            "Departures: line 91 to Divoká Šárka at 00:59, "
+            "line 91 to Divoká Šárka at 03:53."
         )
+        self.assertEqual(texts.departures_text(snap_before["departures"], "cs"), expected_cs)
+        self.assertEqual(texts.departures_text(snap_after["departures"], "cs"), expected_cs)
+        self.assertEqual(texts.departures_text(snap_before["departures"], "en"), expected_en)
+        self.assertEqual(texts.departures_text(snap_after["departures"], "en"), expected_en)
 
 
 class CountdownAndUiFormattingTests(unittest.TestCase):
@@ -322,13 +324,15 @@ class OvernightTtsTests(unittest.TestCase):
             ({"line": "91", "headsign": "Šárka", "minutes": 59},
              "Odjezdy: linka devadesát jedna směr Šárka za padesát devět minut."),
             ({"line": "91", "headsign": "Šárka", "minutes": 60, "time": "01:00"},
-             "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu v jednu hodinu."),
+             "Odjezdy: linka devadesát jedna směr Šárka v jednu hodinu."),
             ({"line": "91", "headsign": "Šárka", "minutes": 60},
              "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu."),
             ({"line": "91", "headsign": "Šárka", "minutes": 61},
              "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu a jednu minutu."),
             ({"line": "91", "headsign": "Šárka", "minutes": 62, "time": "01:02"},
-             "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu a dvě minuty v jednu nula dvě."),
+             "Odjezdy: linka devadesát jedna směr Šárka v jednu nula dvě."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 62},
+             "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu a dvě minuty."),
             ({"line": "91", "headsign": "Šárka", "minutes": 63},
              "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu a tři minuty."),
             ({"line": "91", "headsign": "Šárka", "minutes": 64},
@@ -336,19 +340,25 @@ class OvernightTtsTests(unittest.TestCase):
             ({"line": "91", "headsign": "Šárka", "minutes": 65},
              "Odjezdy: linka devadesát jedna směr Šárka za jednu hodinu a pět minut."),
             ({"line": "91", "headsign": "Šárka", "minutes": 120, "time": "02:00"},
-             "Odjezdy: linka devadesát jedna směr Šárka za dvě hodiny ve dvě hodiny."),
+             "Odjezdy: linka devadesát jedna směr Šárka ve dvě hodiny."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 120},
+             "Odjezdy: linka devadesát jedna směr Šárka za dvě hodiny."),
             ({"line": "91", "headsign": "Šárka", "minutes": 180},
              "Odjezdy: linka devadesát jedna směr Šárka za tři hodiny."),
             ({"line": "91", "headsign": "Šárka", "minutes": 234, "time": "03:49"},
-             "Odjezdy: linka devadesát jedna směr Šárka za tři hodiny a padesát čtyři minut ve tři čtyřicet devět."),
+             "Odjezdy: linka devadesát jedna směr Šárka ve tři čtyřicet devět."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 234},
+             "Odjezdy: linka devadesát jedna směr Šárka za tři hodiny a padesát čtyři minut."),
             ({"line": "91", "headsign": "Šárka", "minutes": 240, "time": "04:00"},
-             "Odjezdy: linka devadesát jedna směr Šárka za čtyři hodiny ve čtyři hodiny."),
+             "Odjezdy: linka devadesát jedna směr Šárka ve čtyři hodiny."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 240},
+             "Odjezdy: linka devadesát jedna směr Šárka za čtyři hodiny."),
             ({"line": "91", "headsign": "Šárka", "minutes": 300},
              "Odjezdy: linka devadesát jedna směr Šárka za pět hodin."),
             ({"line": "91", "headsign": "Šárka", "minutes": 301, "time": "05:01"},
-             "Odjezdy: linka devadesát jedna směr Šárka za pět hodin a jednu minutu v pět nula jedna."),
+             "Odjezdy: linka devadesát jedna směr Šárka v pět nula jedna."),
             ({"line": "91", "headsign": "Šárka", "minutes": 360, "time": "06:00"},
-             "Odjezdy: linka devadesát jedna směr Šárka za šest hodin v šest hodin."),
+             "Odjezdy: linka devadesát jedna směr Šárka v šest hodin."),
             ({"line": "91", "headsign": "Šárka", "minutes": 360},
              "Odjezdy: linka devadesát jedna směr Šárka za šest hodin."),
             ({"line": "91", "headsign": "Šárka", "minutes": 361},
@@ -369,21 +379,27 @@ class OvernightTtsTests(unittest.TestCase):
             ({"line": "91", "headsign": "Šárka", "minutes": 59},
              "Departures: line 91 to Šárka in 59 minutes."),
             ({"line": "91", "headsign": "Šárka", "minutes": 60, "time": "01:00"},
-             "Departures: line 91 to Šárka in 1 hour at 01:00."),
+             "Departures: line 91 to Šárka at 01:00."),
             ({"line": "91", "headsign": "Šárka", "minutes": 60},
              "Departures: line 91 to Šárka in 1 hour."),
             ({"line": "91", "headsign": "Šárka", "minutes": 61},
              "Departures: line 91 to Šárka in 1 hour and 1 minute."),
             ({"line": "91", "headsign": "Šárka", "minutes": 62, "time": "01:02"},
-             "Departures: line 91 to Šárka in 1 hour and 2 minutes at 01:02."),
+             "Departures: line 91 to Šárka at 01:02."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 62},
+             "Departures: line 91 to Šárka in 1 hour and 2 minutes."),
             ({"line": "91", "headsign": "Šárka", "minutes": 120, "time": "02:00"},
-             "Departures: line 91 to Šárka in 2 hours at 02:00."),
+             "Departures: line 91 to Šárka at 02:00."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 120},
+             "Departures: line 91 to Šárka in 2 hours."),
             ({"line": "91", "headsign": "Šárka", "minutes": 121},
              "Departures: line 91 to Šárka in 2 hours and 1 minute."),
             ({"line": "91", "headsign": "Šárka", "minutes": 234, "time": "03:49"},
-             "Departures: line 91 to Šárka in 3 hours and 54 minutes at 03:49."),
+             "Departures: line 91 to Šárka at 03:49."),
+            ({"line": "91", "headsign": "Šárka", "minutes": 234},
+             "Departures: line 91 to Šárka in 3 hours and 54 minutes."),
             ({"line": "91", "headsign": "Šárka", "minutes": 360, "time": "06:00"},
-             "Departures: line 91 to Šárka in 6 hours at 06:00."),
+             "Departures: line 91 to Šárka at 06:00."),
             ({"line": "91", "headsign": "Šárka", "minutes": 360},
              "Departures: line 91 to Šárka in 6 hours."),
             ({"line": "91", "headsign": "Šárka", "minutes": 361},
@@ -396,6 +412,26 @@ class OvernightTtsTests(unittest.TestCase):
         for dep, expected in cases:
             with self.subTest(dep=dep):
                 self.assertEqual(texts.departures_text([dep], "en"), expected)
+
+    def test_clock_time_speech_stable_across_countdown_changes(self):
+        base = {"line": "91", "headsign": "Šárka", "time": "03:49"}
+        expected = {
+            "cs": "Odjezdy: linka devadesát jedna směr Šárka ve tři čtyřicet devět.",
+            "en": "Departures: line 91 to Šárka at 03:49.",
+        }
+        changed = {
+            "cs": "Odjezdy: linka devadesát jedna směr Šárka ve tři padesát.",
+            "en": "Departures: line 91 to Šárka at 03:50.",
+        }
+        for lang in ("cs", "en"):
+            outputs = [
+                texts.departures_text([dict(base, minutes=mins)], lang)
+                for mins in (234, 233, 60, 59, 0)
+            ]
+            self.assertEqual(outputs, [expected[lang]] * 5)
+            updated = texts.departures_text([dict(base, time="03:50", minutes=234)], lang)
+            self.assertEqual(updated, changed[lang])
+            self.assertNotEqual(updated, expected[lang])
 
     def test_preserves_cancellations_malformed_and_raw_cs_historical(self):
         canceled = {"line": "91", "headsign": "Šárka", "minutes": 234, "time": "03:49", "canceled": True}
